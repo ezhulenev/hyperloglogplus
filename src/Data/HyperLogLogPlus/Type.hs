@@ -13,6 +13,8 @@ module Data.HyperLogLogPlus.Type
     HyperLogLogPlus()
   , insert
   , insertHash
+  , batchInsert
+  , batchInsertHash
   , size
   , intersection
   , cast
@@ -22,11 +24,13 @@ import           Control.Monad
 
 import           Data.HyperLogLogPlus.Config
 
+import           Data.Foldable               (foldl', traverse_)
+
 import           Data.Set                    (Set)
 import qualified Data.Set                    as Set
 
-import           Data.Vector                 ((!))
 import qualified Data.Vector                 as DV
+import           Data.Vector.Unboxed         ((!))
 import qualified Data.Vector.Unboxed         as V
 import qualified Data.Vector.Unboxed.Mutable as MV
 
@@ -76,18 +80,38 @@ import           GHC.Int
 --
 -- >>> intersection $ [(foldr insert mempty [1 .. 15000] ::  HLL), (foldr insert mempty [12000 .. 20000] :: HLL)]
 -- 3100
+--
+--
+-- Performance considerations:
+--
+-- Insertion:
+--
+--  * Using 0 as 'k' MinHash precision sacrifices ability to intersect, but
+--    yields approximately 2x speedup.
+--
+--  * Using the batched inserts (with 'k' > 0) yields about 1.5x speedup.
+--
+--  * Using batched inserts when 'k' is 0 yields 8x speedup compared to the
+--    base case.
+--
+-- Semigroup append:
+--
+--   * Using 0 as 'k' yields 3x speedup.
+--
 data HyperLogLogPlus (p :: Nat) (k :: Nat) = HyperLogLogPlus
-  { hllRank   :: V.Vector Int8
-  , hllMinSet :: Set Hash64
+  { hllRank   :: !(V.Vector Int8)
+  , hllMinSet :: !(Set Hash64)
   } deriving (Eq)
 
 type role HyperLogLogPlus nominal nominal
 
 instance (KnownNat k) => Semigroup (HyperLogLogPlus p k) where
-  (HyperLogLogPlus ar ah) <> (HyperLogLogPlus br bh) = HyperLogLogPlus (V.zipWith max ar br) (iterate Set.deleteMax u !! n)
+  (HyperLogLogPlus ar ah) <> (HyperLogLogPlus br bh) = HyperLogLogPlus (V.zipWith max ar br) (delNMax n u)
     where k = fromIntegral $ natVal (Proxy :: Proxy k)
           u = Set.union ah bh
           n = max 0 (Set.size u - k)
+          delNMax 0 s = s
+          delNMax x s = delNMax (x-1) (Set.deleteMax s)
   {-# INLINE (<>) #-}
 
 instance (KnownNat p, KnownNat k, 4 <= p, p <= 18) => Monoid (HyperLogLogPlus p k) where
@@ -124,6 +148,35 @@ insertHash hash hll@(HyperLogLogPlus rank minSet) = HyperLogLogPlus rank' minSet
                 where s = Set.insert hash minSet
 {-# INLINE insertHash #-}
 
+-- | Insert hashable value
+batchInsert :: forall p k a . (KnownNat p, KnownNat k, Hashable64 a) => [a] -> HyperLogLogPlus p k -> HyperLogLogPlus p k
+batchInsert e = batchInsertHash (map hash64 e)
+{-# INLINABLE batchInsert #-}
+
+-- | Insert already hashed value
+batchInsertHash :: forall p k . (KnownNat p, KnownNat k) => [Hash64] -> HyperLogLogPlus p k -> HyperLogLogPlus p k
+batchInsertHash hs hll@(HyperLogLogPlus rank minSet) = HyperLogLogPlus rank' minSet'
+  where !p = fromIntegral $ pctx hll
+        !k = fromIntegral $ kctx hll
+        rank' = V.modify (\mv ->
+                  traverse_ (\hash -> do
+                    let !idx = bucketIdx p hash
+                    let !rnk = calcRank p hash
+                    old <- MV.read mv idx
+                    when (rnk > old) $ MV.write mv idx rnk
+                  ) hs
+                ) rank
+        minSet'
+            | k == 0 = minSet  -- fast-path, 50% speedup in HLL0 bench
+            | otherwise = foldl' goSet minSet hs
+        goSet ms hash =
+                let s = Set.insert hash ms
+                in if Set.size s > k
+                      then Set.deleteMax s
+                      else s
+{-# INLINABLE batchInsertHash #-}
+
+
 -- | Compute estimated size of HyperLogLogPlus. If number of inserted values is smaller than
 -- MinHash precision this will return exact value
 size :: forall p k . (KnownNat p, KnownNat k) => HyperLogLogPlus p k -> Word64
@@ -145,7 +198,7 @@ estimatedSize hll@(HyperLogLogPlus rank _)
         q =  fromIntegral nb
         nz = fromIntegral . V.length . V.filter (==0) $ rank
         s = V.sum . V.map (\r -> 2.0 ^^ (negate r)) $ rank
-        ae = (alpha nb) * (q ^ 2) * (1.0 / s)
+        ae = (alpha nb) * (q ^ (2 :: Int)) * (1.0 / s)
         e | ae < 5 * q = ae - estimatedBias ae (fromIntegral p)
           | otherwise  = ae
         h | nz > 0     = q * log (q / nz)
@@ -158,17 +211,17 @@ estimatedSize hll@(HyperLogLogPlus rank _)
 -- on empirical results.
 estimatedBias :: Double -> Integer -> Double
 estimatedBias e p
-  | e <= DV.head red = DV.head bd
-  | e >  DV.last red = 0.0
+  | e <= V.head red = V.head bd
+  | e >  V.last red = 0.0
   | otherwise        = case idx of
                          Just j -> (slope * e) + intercept
                            where slope = (bd ! (j +1) - bd ! j) / (red ! (j + 1) - red ! j)
                                  intercept = bd ! (j + 1) - slope * red ! (j + 1)
                          Nothing -> 0.0
   where i = fromIntegral $ p - minP
-        red = rawEstimateData ! i
-        bd = biasData ! i
-        idx = V.find (\x -> red ! x < e && e < red ! (x + 1)) $ V.enumFromN 0 (DV.length red - 2)
+        red = rawEstimateData DV.! i  :: V.Vector Double
+        bd = biasData DV.! i          :: V.Vector Double
+        idx = V.find (\x -> red ! x < e && e < red ! (x + 1)) $ V.enumFromN 0 (V.length red - 2)
 {-#INLINE estimatedBias #-}
 
 -- | Returns an estimate of the size of the intersection
@@ -177,7 +230,7 @@ intersection :: forall p k . (KnownNat p, KnownNat k) => [HyperLogLogPlus p k] -
 intersection hs
   | null hs                        = 0
   | any (\hll -> size hll == 0) hs = 0
-  | otherwise                      = round $ ((fromIntegral r) / (fromIntegral n)) * (fromIntegral ts)
+  | otherwise                      = round $ ((fromIntegral r :: Double) / (fromIntegral n)) * (fromIntegral ts)
     where k = natVal (Proxy :: Proxy k)
           u = Set.unions $ map hllMinSet hs
           ts = size $ foldl1 (<>) hs
